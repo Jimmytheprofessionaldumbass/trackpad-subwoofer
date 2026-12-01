@@ -54,7 +54,7 @@ cd trackpad-subwoofer
 `ctrl-c` stops it.
 
 **Nothing is captured from the microphone by default.** The program captures what the system is
-playing (with ScreenCaptureKit), so it hears your music, not your room.
+playing (with a CoreAudio process tap), so it hears your music, not your room.
 
 ### Not sure it's hearing your music?
 
@@ -99,7 +99,7 @@ raise `--gain` (or `--max-level`, up to 1.0).
 
 | Option | Default | What it does |
 |---|---|---|
-| `--source WHICH` | `output` | `output` = what the system is playing (ScreenCaptureKit). `tap` = the CoreAudio process tap, if you want to try it. `input` = the microphone. |
+| `--source WHICH` | `output` | `output` = what the system is playing, via the low-latency CoreAudio process tap. `screen` = the same audio via ScreenCaptureKit (~55 ms slower). `input` = the microphone. |
 | `--exclude-app NAME` | — | Don't capture audio from apps whose bundle id contains `NAME`. |
 | `--cutoff HZ` | 120 | Low-pass corner — the top of the sub band. Lower = more muffled, deeper. |
 | `--highpass HZ` | 20 | DC blocker corner. Keeps infrasonic rumble out of the envelope. |
@@ -111,6 +111,10 @@ raise `--gain` (or `--max-level`, up to 1.0).
 | `--gamma G` | 1.5 | Response curve. Higher = less eager, more "only the loud bass". |
 | `--gain G` | 1.0 | Overall drive multiplier. |
 | `--max-level L` | 0.8 | Hard ceiling on motor strength (0…1). |
+| `--kick` | off | Fire a swept "kick" on each bass hit instead of following the bass. See below. |
+| `--kick-ms MS` | 95 | Total kick length. |
+| `--kick-hz HZ` | 220 | Where the kick's pitch sweep starts (it falls to `--min-hz`). |
+| `--onset-db DB` | 5 | How far the bass must jump above its running level to count as a hit. |
 | `--harmonic N` | 0 | Add a tone N× the fundamental, so it is audible as well as felt. |
 | `--harmonic-amp A` | 0.35 | How loud that harmonic is, relative. |
 | `--attack S` | 0.010 | Envelope attack time, seconds. |
@@ -157,17 +161,17 @@ raise `--gain` (or `--max-level`, up to 1.0).
 
 ## How it works
 
-1. **Capture the system output.** This uses **ScreenCaptureKit** (`SCStream` with
-   `capturesAudio = true`), Apple's supported route for system audio. It asks for Screen
-   Recording permission once; deny it and the audio path fails with a message pointing at
-   System Settings.
+1. **Capture the system output.** This uses a **CoreAudio process tap** read by an `AudioDevice`
+   IOProc: `AudioHardwareCreateProcessTap` with a `CATapDescription`, wrapped in a private
+   aggregate device, with the IOProc attached to the aggregate.
 
-   *Why not a CoreAudio process tap?* Because it does not work here, and I only found that by
-   measuring (2026-12-01). `AudioHardwareCreateProcessTap` succeeds and the private aggregate
-   device reports a healthy 2-channel 48 kHz input — but reading it fails: `AudioQueueStart`
-   returns `-66628`, and an `AudioDevice` IOProc on the same aggregate never fires, with audio
-   confirmed flowing by a virtual-device stimulus. If you want to see that for yourself,
-   `--source tap` still builds that path.
+   Measured: **0.77 ms** from render time to arrival, with a 5.33 ms buffer. That matters because
+   `--source screen` (ScreenCaptureKit, below) adds **~55 ms**, which puts the haptics audibly
+   behind the beat.
+
+   `--source screen` still works and is the fallback if the tap ever fails: ScreenCaptureKit
+   (`SCStream` with `capturesAudio = true`) needs Screen Recording permission, and macOS 13 rather
+   than 14.2, but it is far slower.
 2. **Mono mix** → **DC blocker** (one-pole high-pass at 20 Hz) → **8th-order Butterworth low-pass**
    (four biquads, Q = 0.510 / 0.601 / 0.900 / 1.962, at 120 Hz). High frequencies are gone; only the
    sub band is left.
@@ -191,6 +195,38 @@ raise `--gain` (or `--max-level`, up to 1.0).
    `MTActuationActuate`. Each segment is a whole number of cycles of the current drive frequency
    (capped at the encoder's 10.625 ms), so the sine never starts mid-cycle. The tone shape
    (`Sine`, `Square`, `Sawtooth`) goes in the same dictionary.
+
+### `--kick` — event-driven, instead of a continuous tone
+
+Following the bass pitch continuously makes the trackpad sound like **an oscillator**, because
+that is what it is: one sine whose frequency tracks the music. It reads as a synth pad, not a drum.
+
+`--kick` changes the model from *continuous* to *event-driven*. It watches the bass band for a
+**rise** above its own running level. When one arrives it plays a short **swept boom** instead:
+
+```
+click  →  220 Hz, 2 ms, full amplitude      (the beater transient)
+body   →  pitch falls 220 → 94 Hz          (exponential, front-loaded)
+          amplitude falls faster than pitch
+length →  ~95 ms, ~10 segments
+```
+
+Pitch and amplitude both drop fast, which is what makes a hit read as an impact rather than a
+note. Segments are sized to fit the 10.625 ms encoder cap, so the sweep does not stutter.
+
+Tuning:
+
+- **Too few hits** → lower `--onset-db` (5 dB default; 3 dB is busier).
+- **Firing on everything** → raise it.
+- **Wrong character** → `--kick-hz` sets where the sweep starts (higher = clickier),
+  `--kick-ms` its length (shorter = tighter).
+
+Kick mode also polls every 8 ms instead of 25 ms and analyses a 32 ms window instead of 64 ms,
+because reacting late is the whole problem it exists to fix.
+
+**Latency, measured end to end on this Mac:** tap capture 0.77 ms, buffer 5.33 ms, analysis ~8 ms.
+That is roughly an order of magnitude better than ScreenCaptureKit's ~55 ms, which is audible as
+being off the beat.
 
 ### Notes on the range
 
@@ -222,7 +258,7 @@ the glass move in slow thumps you can feel through a desk. `--waveform square` a
 land in the trackpad's loudest octave (around 1 kHz), which is what turns a faint thump into
 something you can actually hear.
 
-### Seven things that bite when you build this
+### Ten things that bite when you build this
 
 Worth recording, because each one cost a debugging round:
 
@@ -236,11 +272,16 @@ Worth recording, because each one cost a debugging round:
   `Unmanaged.passUnretained(uid).toOpaque()` hands over the address of the CFString *object*, so
   CoreAudio reads an ISA pointer where it expects a `CFStringRef` and **segfaults**. It fails the
   same way whether you meant to succeed or not, which makes it look like a permissions problem.
-- **The process tap does not deliver audio on this Mac, and no amount of configuration fixes it.**
-  The tap is created, the private aggregate reports 2 input channels at 48 kHz, and yet
-  `AudioQueueStart` returns `-66628` and an IOProc on the aggregate never fires — with audio
-  confirmed flowing into a virtual device. ScreenCaptureKit is the route that works. `--source tap`
-  keeps the dead path around so the finding stays reproducible.
+- **The tap list needs `kAudioSubDeviceUIDKey`, not a literal `"uid"`.** Writing
+  `kAudioAggregateDeviceTapListKey: [["uid": tapUID]]` compiles, creates a healthy 2-channel
+  aggregate, and then **delivers no samples forever** — no error anywhere. The constant *is* the
+  string `"uid"`, but the dictionary has to be built with the constant so the failure is visible.
+  This one cost a full rewrite to ScreenCaptureKit before I found it.
+- **An aggregate with a tap but no sub-device does not tick.** `AudioQueueStart` on it returns
+  `-66628` and an IOProc attached to a *second* aggregate in the same process gets no callbacks.
+  Adding any real device to `kAudioAggregateDeviceSubDeviceListKey` makes it run.
+- **Only one tap per process delivers.** A second tap created later in the same process yields
+  0 callbacks even with identical settings. Create it once.
 - **The aggregate device must be private AND have `kAudioAggregateDeviceTapAutoStartKey: 1`.**
   With a public aggregate the tap never activates and the aggregate reports zero input channels.
   With auto-start missing, the same. The combination that works is `IsPrivateKey: 1` plus

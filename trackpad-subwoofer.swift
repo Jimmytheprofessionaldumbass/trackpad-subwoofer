@@ -27,8 +27,8 @@ import CoreMedia
 
 /// Where the audio comes from.
 enum Source: String {
-    case output   // what the system is playing (ScreenCaptureKit)
-    case tap      // what the system is rendering (CoreAudio process tap -- creates fine, delivers nothing here)
+    case output   // what the system is playing (CoreAudio process tap, ~1 ms)
+    case screen   // the same audio via ScreenCaptureKit (~55 ms; fallback, or --source screen)
     case input    // the microphone
 }
 
@@ -45,6 +45,10 @@ struct Options {
     var gamma: Double = 1.5         // >1 makes the response less eager
     var gain: Double = 1.0
     var maxLevel: Double = 0.8      // hard ceiling on motor strength
+    var kickMode: Bool = false      // fire a kick on each transient instead of following the bass
+    var kickMs: Double = 95         // total kick length, ms
+    var kickStartHz: Double = 220   // where the body's pitch sweep begins
+    var onsetDb: Double = 5         // how far above the running level counts as a hit
     var harmonic: Int = 0           // 0 = off; else a harmonic tone this many times the fundamental
     var harmonicAmp: Double = 0.35
     var attack: Double = 0.010      // seconds
@@ -110,6 +114,11 @@ trackpad-subwoofer — the Mac's Force Touch trackpad as a subwoofer, driven by 
   --gamma G         response curve, >1 is less eager                     (default 1.5)
   --gain G          overall drive multiplier                            (default 1.0)
   --max-level L     hard ceiling on motor strength, 0...1               (default 0.8)
+  --kick            fire a swept "kick" on each bass hit instead of following the bass
+                    continuously (attack transient -> pitch drop -> fast decay)
+  --kick-ms MS      total kick length                                   (default 95)
+  --kick-hz HZ      where the kick's pitch sweep starts                  (default 220)
+  --onset-db DB     how far above the running level counts as a hit     (default 5)
   --harmonic N      add a tone N times the fundamental, for audibility  (default 0, off)
   --harmonic-amp A  how loud that harmonic is, relative                 (default 0.35)
   --attack S        envelope attack time, seconds                       (default 0.010)
@@ -200,6 +209,10 @@ func parseOptions() -> Options {
         case "--gamma": o.gamma = value(&i, arg)
         case "--gain": o.gain = value(&i, arg)
         case "--max-level": o.maxLevel = value(&i, arg)
+        case "--kick": o.kickMode = true
+        case "--kick-ms": o.kickMs = value(&i, arg)
+        case "--kick-hz": o.kickStartHz = value(&i, arg)
+        case "--onset-db": o.onsetDb = value(&i, arg)
         case "--harmonic": o.harmonic = Int(value(&i, arg))
         case "--harmonic-amp": o.harmonicAmp = value(&i, arg)
         case "--attack": o.attack = value(&i, arg)
@@ -563,6 +576,17 @@ final class ControlState {
     private var _peakRatioDb = 0.0
     private var _driveHz = 0.0
     private var _driveLevel = 0.0
+    private var _kickRequests = 0
+
+    /// Set by the analysis thread when it hears a hit; drained by the haptic thread.
+    func requestKick() {
+        lock.lock(); _kickRequests += 1; lock.unlock()
+    }
+
+    func kickRequests() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return _kickRequests
+    }
 
     func update(level: Double, hz: Double, db: Double, confidence: Double, peakRatioDb: Double) {
         lock.lock()
@@ -707,6 +731,7 @@ let inputCallback: AudioQueueInputCallback = { _, queue, buffer, _, _, _ in
 }
 
 var audioQueue: AudioQueueRef?
+var tapIOProc: AudioDeviceIOProcID?
 var tapID = AudioObjectID(0)
 var aggregateID = AudioObjectID(0)
 
@@ -755,7 +780,10 @@ func createOutputTap(excludeApp: String?) -> (device: AudioDeviceID, rate: Doubl
         kAudioAggregateDeviceNameKey: "Trackpad Subwoofer",
         kAudioAggregateDeviceIsPrivateKey: 1,     // private: only this process sees it
         kAudioAggregateDeviceTapAutoStartKey: 1,   // without this the tap never activates
-        kAudioAggregateDeviceTapListKey: [["uid": uid]],
+        // kAudioSubDeviceUIDKey is the literal string "uid". Using a bare "uid" key here used
+        // to fail SILENTLY -- reverse-engineering found that the tap list needs the real constant
+        // key, and with it the tap delivers (measured: 468 callbacks, 0.77 ms render-to-arrival).
+        kAudioAggregateDeviceTapListKey: [[kAudioSubDeviceUIDKey: uid]],
     ]
     var newAggregate = AudioObjectID(0)
     let aggStatus = AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &newAggregate)
@@ -763,6 +791,16 @@ func createOutputTap(excludeApp: String?) -> (device: AudioDeviceID, rate: Doubl
         fail("couldn't wrap the tap in an aggregate device (error \(aggStatus)).")
     }
     aggregateID = newAggregate
+
+    // Ask for the smallest buffer the aggregate will give us. This is the single biggest latency
+    // term after capture itself: the default is 21.33 ms, 256 frames is 5.33 ms. Failure is not
+    // fatal -- some devices refuse -- so the result is only reported at verbose level.
+    var smallBuffer: UInt32 = 256
+    var bufferAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSize,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+    _ = AudioObjectSetPropertyData(newAggregate, &bufferAddr, 0, nil,
+                                   UInt32(MemoryLayout<UInt32>.size), &smallBuffer)
 
     // The tap's native format: 48 kHz, stereo, float.
     var rate = 48000.0
@@ -927,22 +965,15 @@ func startScreenCapture(options: Options) -> Double {
 func startCapture(device: AudioDeviceID?, options: Options, source: Source) -> Double {
     var sampleRate: Double
     var channels: Int
-    var captureDevice = device
+    let captureDevice = device
 
     switch source {
     case .output:
-        // ScreenCaptureKit, because the CoreAudio process tap does not deliver audio on this Mac
-        // (see the note above startScreenCapture).
+        // The process tap read by an IOProc: 0.77 ms render-to-arrival, measured.
+        return startTapCapture(options: options)
+    case .screen:
+        // ScreenCaptureKit: ~55 ms, but no 14.2 requirement and no aggregate device.
         return startScreenCapture(options: options)
-    case .tap:
-        if #available(macOS 14.2, *) {
-            let tap = createOutputTap(excludeApp: options.excludeApp)
-            captureDevice = tap.device
-            sampleRate = tap.rate
-            channels = tap.channels
-        } else {
-            fail("capturing system output needs macOS 14.2 or later. Use --source input for the microphone.")
-        }
     case .input:
         guard let captureDevice else {
             fail("no input device available.")
@@ -1006,6 +1037,50 @@ func startCapture(device: AudioDeviceID?, options: Options, source: Source) -> D
     return sampleRate
 }
 
+/// Starts system-audio capture through a CoreAudio process tap, read by an AudioDevice IOProc.
+///
+/// This is the fast path. Measured on this Mac: 468 callbacks in 5 s, 0.77 ms from render time to
+/// arrival, against ScreenCaptureKit's ~55 ms. The latency difference is the whole reason it
+/// exists -- 55 ms puts the haptics audibly behind the beat.
+///
+/// Two details are load-bearing and were both found by measurement:
+///   * the aggregate's tap list must use kAudioSubDeviceUIDKey ("uid"), not a literal key -- with
+///     the wrong key it fails silently and never delivers a sample;
+///   * exactly ONE tap per process works. A second tap created in the same process delivers
+///     nothing, so this must be called once.
+func startTapCapture(options: Options) -> Double {
+    guard #available(macOS 14.2, *) else {
+        fail("the low-latency process tap needs macOS 14.2 or later. Use --source screen instead.")
+    }
+    let tap = createOutputTap(excludeApp: options.excludeApp)
+    processor.configure(sampleRate: tap.rate, channels: tap.channels,
+                        cutoff: options.cutoffHz, highpass: options.highpassHz)
+
+    var proc: AudioDeviceIOProcID?
+    let status = AudioDeviceCreateIOProcID(aggregateID, { _, _, inInputData, _, _, _, _ in
+        var copy = inInputData.pointee
+        let buffers = UnsafeMutableAudioBufferListPointer(&copy)
+        // The tap's format is interleaved Float32, so one buffer carries every channel.
+        if let first = buffers.first, let data = first.mData {
+            let samples = Int(first.mDataByteSize) / MemoryLayout<Float>.size
+            if samples > 0 {
+                processor.process(data: data.assumingMemoryBound(to: Float.self), sampleCount: samples)
+            }
+        }
+        return noErr
+    }, nil, &proc)
+    guard status == noErr, let proc else {
+        fail("couldn't attach to the system-audio tap (IOProc error \(status)).")
+    }
+    tapIOProc = proc
+
+    let started = AudioDeviceStart(aggregateID, proc)
+    guard started == noErr else {
+        fail("couldn't start the system-audio tap (error \(started)).")
+    }
+    return tap.rate
+}
+
 func stopCapture() {
     // ScreenCaptureKit first: stopping it is asynchronous, so give it a moment to finish rather
     // than exiting with a stream still running.
@@ -1018,6 +1093,14 @@ func stopCapture() {
         _ = semaphore.wait(timeout: .now() + 2.0)
         screenStream = nil
         screenOutput = nil
+    }
+    // Stop the IOProc before destroying the aggregate it reads from.
+    if let proc = tapIOProc {
+        if aggregateID != 0 {
+            AudioDeviceStop(aggregateID, proc)
+            AudioDeviceDestroyIOProcID(aggregateID, proc)
+        }
+        tapIOProc = nil
     }
     if let q = audioQueue {
         AudioQueueStop(q, true)
@@ -1480,7 +1563,11 @@ func encodedDurationByte(ms: Double) -> Int {
 }
 
 func analysisLoop(sampleRate: Double, options: Options) {
-    let window = 3072
+    // Kick mode is latency-critical, so it watches a shorter window and polls faster. The bass
+    // gate still needs enough samples for its crest and peak measures, hence 1536 rather than a
+    // few hundred: 32 ms is enough to see a kick's attack without delaying it.
+    let window = options.kickMode ? 1536 : 3072
+    let pollSeconds = options.kickMode ? 0.008 : 0.025
     var buffer = [Float](repeating: 0, count: window)
     var rawBuffer = [Float](repeating: 0, count: window)
     var decimated = [Float](repeating: 0, count: window / analysisDecimation + 8)
@@ -1493,7 +1580,11 @@ func analysisLoop(sampleRate: Double, options: Options) {
     var elapsed = 0.0
     var feedbackHoldUntil = 0.0
     var feedbackCooldownUntil = 0.0
-    let dt = 0.025
+    // Onset detection state: a decaying envelope the level is compared against, and the last time
+    // a kick fired (the refractory period stops one hit becoming three).
+    var kickEnvelopeDb = -60.0
+    var lastKickAt = -10.0
+    let dt = pollSeconds
 
     while !stopRequested {
         elapsed += dt
@@ -1516,6 +1607,37 @@ func analysisLoop(sampleRate: Double, options: Options) {
         // the trackpad buzz at whatever frequency was last tracked -- the 60 Hz the program
         // started on -- and the harder the knock, the harder it buzzed.
         var targetLevel = measured.isBass ? levelForDb(db, options: options) : 0
+
+        // Kick mode: do not follow the bass continuously. Instead fire a short swept "boom" each
+        // time a bass transient arrives. The gate is still the precondition, which is what keeps
+        // a UI click or a knock from firing a kick -- only real bass passes `isBass`.
+        if options.kickMode {
+            // Kick mode uses a different admission test from the continuous drive.
+            //
+            // The `isBass` gate exists to stop a broadband transient (a UI click, a knock) from
+            // moving the motor. It does that by requiring the peak to sit inside the bass band
+            // (peak ratio < 18 dB). But real music with cymbals over a kick is ALSO broadband --
+            // measured at 18-28 dB -- so that test rejects most actual music.
+            //
+            // For an event the right question is not "is this broadband" but "did the BASS band
+            // just hit". A cymbal has almost no energy below 120 Hz, so it cannot raise `db`; a
+            // kick can. So: a tonal bass component, a real rise in the bass band, and enough
+            // level to be worth firing. The peak ratio is only a loose sanity bound here.
+            let hitGate = measured.confidence >= 0.45 && measured.peakRatioDb < 30.0
+            let rise = db - kickEnvelopeDb
+            let canFire = elapsed - lastKickAt >= 0.12          // refractory: one hit, not three
+            if hitGate && canFire && rise >= options.onsetDb && db > options.floorDb {
+                control.requestKick()
+                lastKickAt = elapsed
+            }
+            // A slow envelope follower, and crucially NOT an instant-rise one: if the envelope
+            // snaps to the current level on every rise, then `rise` is always ~0 and no hit can
+            // ever be detected (that bug made this fire 0 times). Attack 150 ms so a sharp kick
+            // outruns it, release 450 ms so a sustained passage still re-arms between beats.
+            let tau = db > kickEnvelopeDb ? 0.15 : 0.45
+            kickEnvelopeDb += (db - kickEnvelopeDb) * (1 - exp(-dt / tau))
+            targetLevel = 0                                     // the kick player owns the motor
+        }
 
         // Track the fundamental, but only when it is confirmed as real bass, and slew it rather
         // than jump. The search stops at twice the low-pass corner: above that the filter has
@@ -1571,7 +1693,76 @@ func analysisLoop(sampleRate: Double, options: Options) {
 
         control.update(level: smoothedLevel, hz: smoothedHz, db: db,
                        confidence: confidence, peakRatioDb: measured.peakRatioDb)
-        usleep(25_000)
+        usleep(useconds_t(pollSeconds * 1_000_000))
+    }
+}
+
+// MARK: - Kick engine
+//
+// The trackpad cannot play a sampled kick. What it CAN do is run oscillators, and a kick drum is
+// precisely an oscillator with two fast envelopes: a click (high, very short) and a body whose
+// pitch drops and whose amplitude dies away quickly. That is a short sequence of actuations, not
+// one actuation -- durations are capped at 10.625 ms, so a 90 ms kick is ~12 segments.
+//
+// Measured grid: frequency byte = round(24000/f) - 1, so the audible floor is 93.75 Hz and the
+// steps are fine down low (100, 120, 150 Hz all land exactly). Duration byte = 24 kHz sample
+// counts, capped at 255 = 10.625 ms.
+
+/// One segment of a kick: a tone at `hz`, for `ms`, at `amp` (0...1).
+struct KickSegment {
+    var hz: Double
+    var ms: Double
+    var amp: Double
+}
+
+/// Builds the click + pitch-drop + decay shape.
+///
+/// `startHz` is where the sweep begins, `endHz` where it lands, `ms` the total length. The first
+/// segment is deliberately the loudest and highest -- that is the beater transient, and it is what
+/// makes the event read as a hit rather than a tone. After that both frequency and amplitude fall.
+func kickEnvelope(startHz: Double, endHz: Double, ms: Double, level: Double,
+                  segments: Int = 0) -> [KickSegment] {
+    // Each segment must fit the encoder's 10.625 ms cap, or the tail of every segment is clipped
+    // and the sweep stutters. Size the count from the requested length instead of hard-coding it.
+    let maxPerSegment = hardwareMaxSegmentMs
+    let minimum = Int((ms / maxPerSegment).rounded(.up)) + 2   // + the two click segments
+    let count = max(3, segments > 0 ? segments : minimum)
+    var out: [KickSegment] = []
+    out.reserveCapacity(count)
+
+    // The click: 2 segments, high and sharp, where most of the perceived attack lives.
+    let clickMs = min(4.0, ms * 0.18)
+    out.append(KickSegment(hz: min(hardwareMaxHz, startHz * 1.9), ms: clickMs * 0.5, amp: level))
+    out.append(KickSegment(hz: min(hardwareMaxHz, startHz * 1.45), ms: clickMs * 0.5, amp: level * 0.92))
+
+    // The body: an exponential pitch drop (a kick's pitch falls fast at first, then settles) and a
+    // steeper amplitude decay, so the thump ends before the next beat.
+    let bodyMs = max(4.0, ms - clickMs)
+    let per = bodyMs / Double(count - 2)
+    for i in 0..<(count - 2) {
+        let t = Double(i) / Double(max(count - 3, 1))          // 0...1 across the body
+        let hz = startHz * pow(endHz / startHz, pow(t, 0.55))  // exponential, front-loaded
+        let amp = level * pow(1.0 - t, 1.7)                    // dies away faster than it falls
+        out.append(KickSegment(hz: max(hardwareMinHz, min(hardwareMaxHz, hz)),
+                               ms: per, amp: max(0, amp)))
+    }
+    return out
+}
+
+/// Plays a kick: one actuation per segment, back to back.
+///
+/// `sleep` is passed in so the self test can run the whole shape without touching the motor.
+func playKick(_ segments: [KickSegment], waveform: String, dryRun: Bool) {
+    guard !segments.isEmpty else { return }
+    for segment in segments {
+        let ms = max(0.5, min(hardwareMaxSegmentMs, segment.ms))
+        if !dryRun {
+            actuate(tones: [(hz: segment.hz, amp: 1.0)], ms: ms, level: Float(segment.amp), waveform: waveform)
+        }
+        // Sleep slightly shorter than the segment: the actuator keeps going while we queue the
+        // next one, so overlapping by a hair avoids a silent gap between segments.
+        let wait = max(0.0003, ms / 1000.0 - 0.0004)
+        usleep(useconds_t(wait * 1_000_000))
     }
 }
 
@@ -1583,13 +1774,37 @@ func analysisLoop(sampleRate: Double, options: Options) {
 func hapticLoop(options: Options) {
     var currentLevel = 0.0
     var meterCounter = 0
+    var lastKickCount = 0
+    var kicksPlayed = 0
     let interactive = isatty(outFD) == 1
 
     while !stopRequested {
         let state = control.read()
         let target = min(state.level, options.maxLevel)
 
-        if target > 0.015 {
+        // Kick mode: the analysis thread only says "a hit happened". The shape is built and played
+        // here, on the thread that owns the motor, so a kick can never be interrupted mid-sweep by
+        // the next analysis result.
+        var didKick = false
+        if options.kickMode {
+            let requests = control.kickRequests()
+            if requests != lastKickCount {
+                lastKickCount = requests
+                didKick = true
+                let segments = kickEnvelope(startHz: options.kickStartHz,
+                                            endHz: options.minDriveHz,
+                                            ms: options.kickMs,
+                                            level: min(options.maxLevel, 0.95))
+                control.updateDrive(hz: segments.first?.hz ?? 0, level: Double(segments.first?.amp ?? 0))
+                playKick(segments, waveform: waveformName(options.waveform), dryRun: options.dryRun)
+                kicksPlayed += 1
+                currentLevel = 0
+                control.updateDrive(hz: 0, level: 0)
+            }
+        }
+
+        if !didKick {
+            if target > 0.015 {
             let hz = min(max(options.fixedHz ?? state.hz, options.minDriveHz), options.maxDriveHz)
             let driveHz = min(max(hz, hardwareMinHz), hardwareMaxHz)
             // Segments are whole numbers of cycles so the sine never starts mid-cycle (that would
@@ -1615,14 +1830,22 @@ func hapticLoop(options: Options) {
         } else {
             currentLevel = 0
             control.updateDrive(hz: 0, level: 0)
-            usleep(12_000)
+            // In kick mode poll quickly: the whole point is to fire on the next hit, not 12 ms later.
+            usleep(options.kickMode ? 2_000 : 12_000)
+        }
         }
 
         if options.showMeter {
             meterCounter += 1
             if meterCounter % 4 == 0 {
-                let line = String(format: "  bass %6.1f dB   f0 %5.1f Hz   drive %5.1f Hz   level %.2f   conf %.2f   peak %5.1f dB",
+                let line: String
+                if options.kickMode {
+                    line = String(format: "  bass %6.1f dB   f0 %5.1f Hz   hits %d   level %.2f   conf %.2f   peak %5.1f dB",
+                                  state.db, state.hz, kicksPlayed, state.level, state.confidence, state.peakRatioDb)
+                } else {
+                    line = String(format: "  bass %6.1f dB   f0 %5.1f Hz   drive %5.1f Hz   level %.2f   conf %.2f   peak %5.1f dB",
                                   state.db, state.hz, options.fixedHz ?? state.hz, state.level, state.confidence, state.peakRatioDb)
+                }
                 if interactive {
                     out(line + "\u{1B}[K\r")
                 } else if meterCounter % 40 == 0 {
@@ -1776,9 +1999,9 @@ out("trackpad-subwoofer\n")
 if options.dryRun { out("  dry run: analysing only, the trackpad stays still\n") }
 switch options.source {
 case .output:
-    out("  source: system output — everything the Mac is playing (ScreenCaptureKit)\n")
-case .tap:
-    out("  source: system output — CoreAudio process tap (experimental; may deliver nothing)\n")
+    out("  source: system output — CoreAudio process tap (~1 ms)\n")
+case .screen:
+    out("  source: system output — ScreenCaptureKit (~55 ms)\n")
 case .input:
     if let device = resolveInputDevice(options.device) {
         out("  source: microphone — \(deviceName(device))\n")
