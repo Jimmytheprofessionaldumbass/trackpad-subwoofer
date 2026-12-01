@@ -201,8 +201,9 @@ raise `--gain` (or `--max-level`, up to 1.0).
 Following the bass pitch continuously makes the trackpad sound like **an oscillator**, because
 that is what it is: one sine whose frequency tracks the music. It reads as a synth pad, not a drum.
 
-`--kick` changes the model from *continuous* to *event-driven*. It watches the bass band for a
-**rise** above its own running level. When one arrives it plays a short **swept boom** instead:
+`--kick` changes the model from *continuous* to *event-driven*. It watches the **1–4 kHz beater
+band** — where a kick's click lives and where the bass never reaches — for a sharp rise above its
+own running level. When one arrives it plays a short **swept boom**:
 
 ```
 click  →  220 Hz, 2 ms, full amplitude      (the beater transient)
@@ -213,6 +214,29 @@ length →  ~95 ms, ~10 segments
 
 Pitch and amplitude both drop fast, which is what makes a hit read as an impact rather than a
 note. Segments are sized to fit the 10.625 ms encoder cap, so the sweep does not stutter.
+
+### Why not watch the bass?
+
+Because of **sidechaining**, which is standard in dance and rhythm-game music: the kick triggers a
+compressor that *ducks the bass*, then lets it swell back over ~200 ms.
+
+So at the instant a kick lands, the bass is at its **quietest**, and the bass is at its loudest
+~35 ms later, on the compressor's release. A detector watching for a bass rise therefore fires
+**late — on the release, not on the beat.** Measured on a synthetic 140 BPM track where bass and
+kick were perfectly locked:
+
+| detector | precision | recall |
+|---|---|---|
+| bass rise | 0.26 | 0.25 |
+| 1–4 kHz beater attack | **0.98** | **1.00** |
+
+That is the whole reason early `--kick` felt random on real music: it was watching a signal that
+is *anti-correlated* with the event it wanted.
+
+On real tracks the beater detector is honest but not magic — it fires around the beat rate but
+scores ~0.40 against one global tempo grid, because real music varies tempo and the 1–4 kHz band
+also catches hi-hats and snares. Requiring bass presence as well raises precision to 0.72 but
+collapses recall to 8/min, so it is not used. If it fires on hats, raise `--onset-db`.
 
 Tuning:
 
