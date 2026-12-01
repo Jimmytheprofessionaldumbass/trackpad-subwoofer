@@ -53,8 +53,26 @@ cd trackpad-subwoofer
 
 `ctrl-c` stops it.
 
-**Nothing is captured from the microphone by default.** The program taps what the system is playing
-(a CoreAudio process tap), so it hears your music, not your room.
+**Nothing is captured from the microphone by default.** The program captures what the system is
+playing (with ScreenCaptureKit), so it hears your music, not your room.
+
+### Not sure it's hearing your music?
+
+Run `./trackpad-subwoofer --explore`. It opens a small read-only tool that lists every output
+device (marking the default one — that's where your music is going) and then lets you watch a live
+level meter on the system audio, or on any microphone, for comparison.
+
+That distinction is the whole point. For a long time this program looked like it worked while it
+was actually listening to the **microphone**, so a silent room produced a quiet 43 Hz rumble that
+read like bass. The explorer makes the difference obvious: play music and the SYSTEM AUDIO meter
+jumps; stay quiet and it falls to the floor.
+
+```
+  SYSTEM AUDIO: RMS  -13.4 dB   bass  60%   -> MUSIC (bass-heavy)
+  ███████████████████████·····
+```
+
+It also needs Screen Recording permission (same as the main program), and it never plays a sound.
 
 ### Try it
 
@@ -67,8 +85,12 @@ without moving anything. The meter shows the bass level in dB, the detected fund
 drive strength:
 
 ```
-  bass -41.9 dB   f0  40.4 Hz   drive  40.4 Hz   level 0.21   conf 0.52
+  bass -17.1 dB   f0  93.8 Hz   drive  93.8 Hz   level 0.80   conf 0.98   peak   7.5 dB
 ```
+
+`peak` is the bass gate's bandwidth test: how far the loudest sample of the original signal sticks
+out above the bass band. Under 18 dB it is bass; a click or a knock lands at 27 dB or more and is
+refused.
 
 If it feels more like a buzzer than bass, lower `--cutoff` and `--max-hz`. If it's too subtle,
 raise `--gain` (or `--max-level`, up to 1.0).
@@ -77,7 +99,7 @@ raise `--gain` (or `--max-level`, up to 1.0).
 
 | Option | Default | What it does |
 |---|---|---|
-| `--source WHICH` | `output` | `output` = what the system is playing. `input` = the microphone. |
+| `--source WHICH` | `output` | `output` = what the system is playing (ScreenCaptureKit). `tap` = the CoreAudio process tap, if you want to try it. `input` = the microphone. |
 | `--exclude-app NAME` | — | Don't capture audio from apps whose bundle id contains `NAME`. |
 | `--cutoff HZ` | 120 | Low-pass corner — the top of the sub band. Lower = more muffled, deeper. |
 | `--highpass HZ` | 20 | DC blocker corner. Keeps infrasonic rumble out of the envelope. |
@@ -94,6 +116,7 @@ raise `--gain` (or `--max-level`, up to 1.0).
 | `--attack S` | 0.010 | Envelope attack time, seconds. |
 | `--release S` | 0.120 | Envelope release time, seconds. |
 | `--dry-run` | — | Capture and analyse, but don't drive the trackpad. |
+| `--explore` | — | Open `device-explorer`: see what this Mac is playing and which device carries it. Read only, no sound. |
 | `--selftest` | — | Verify the filter, pitch tracking and tone-shape encoding. No device, no sound. |
 | `--check` | — | Report the haptic and capture paths, then exit. Captures nothing. |
 | `--list-devices` | — | List input devices, then exit. |
@@ -134,10 +157,17 @@ raise `--gain` (or `--max-level`, up to 1.0).
 
 ## How it works
 
-1. **Capture the system output.** macOS 14.2 added *process taps*: `AudioHardwareCreateProcessTap`
-   with a `CATapDescription` creates a tap on what apps are playing. The tap isn't a device, so it's
-   wrapped in an **aggregate device** (`AudioHardwareCreateAggregateDevice`) with the tap in its
-   `kAudioAggregateDeviceTapListKey`. That aggregate is what an `AudioQueue` reads from, in Float32.
+1. **Capture the system output.** This uses **ScreenCaptureKit** (`SCStream` with
+   `capturesAudio = true`), Apple's supported route for system audio. It asks for Screen
+   Recording permission once; deny it and the audio path fails with a message pointing at
+   System Settings.
+
+   *Why not a CoreAudio process tap?* Because it does not work here, and I only found that by
+   measuring (2026-12-01). `AudioHardwareCreateProcessTap` succeeds and the private aggregate
+   device reports a healthy 2-channel 48 kHz input — but reading it fails: `AudioQueueStart`
+   returns `-66628`, and an `AudioDevice` IOProc on the same aggregate never fires, with audio
+   confirmed flowing by a virtual-device stimulus. If you want to see that for yourself,
+   `--source tap` still builds that path.
 2. **Mono mix** → **DC blocker** (one-pole high-pass at 20 Hz) → **8th-order Butterworth low-pass**
    (four biquads, Q = 0.510 / 0.601 / 0.900 / 1.962, at 120 Hz). High frequencies are gone; only the
    sub band is left.
@@ -192,10 +222,25 @@ the glass move in slow thumps you can feel through a desk. `--waveform square` a
 land in the trackpad's loudest octave (around 1 kHz), which is what turns a faint thump into
 something you can actually hear.
 
-### Five things that bite when you build this
+### Seven things that bite when you build this
 
 Worth recording, because each one cost a debugging round:
 
+- **`AudioQueueNewInput` with a NULL device does not open "the tap". It opens the microphone.**
+  The queue binds to `AQDefaultDevice`, the default *input* device, and reports exactly that if you
+  ask it via `kAudioQueueProperty_CurrentDevice`. This shipped for a while: output mode looked
+  plausible because the mic delivered a steady −44 dB of room noise with a ~43 Hz rumble, which
+  reads like "quiet bass". It was the room. Always bind explicitly and always check what you got.
+- **`AudioQueueSetProperty(kAudioQueueProperty_CurrentDevice, …)` wants the address of a variable
+  holding a `CFStringRef`** — C semantics, `&uid`. Passing
+  `Unmanaged.passUnretained(uid).toOpaque()` hands over the address of the CFString *object*, so
+  CoreAudio reads an ISA pointer where it expects a `CFStringRef` and **segfaults**. It fails the
+  same way whether you meant to succeed or not, which makes it look like a permissions problem.
+- **The process tap does not deliver audio on this Mac, and no amount of configuration fixes it.**
+  The tap is created, the private aggregate reports 2 input channels at 48 kHz, and yet
+  `AudioQueueStart` returns `-66628` and an IOProc on the aggregate never fires — with audio
+  confirmed flowing into a virtual device. ScreenCaptureKit is the route that works. `--source tap`
+  keeps the dead path around so the finding stays reproducible.
 - **The aggregate device must be private AND have `kAudioAggregateDeviceTapAutoStartKey: 1`.**
   With a public aggregate the tap never activates and the aggregate reports zero input channels.
   With auto-start missing, the same. The combination that works is `IsPrivateKey: 1` plus
@@ -206,7 +251,7 @@ Worth recording, because each one cost a debugging round:
 - **The tone-type string is case-sensitive.** `"Sine"` encodes as type 1, `"Square"` as 2,
   `"Sawtooth"` as 3 — but `"sine"` or `"square"` silently become 0 (Gaussian). No error, just the
   wrong waveform, so the program maps its option to the exact dictionary string.
-- **The feedback guard only matters in microphone mode.** With the system-output tap there is no
+- **The feedback guard only matters in microphone mode.** With system-output capture there is no
   acoustic path from the motor back to the source, so no loop is possible. Switch to
   `--source input` and the built-in mic sits right next to the trackpad: the motor shakes the
   glass, the glass shakes the air, the mic hears the motor. The guard handles that (runaway → 150 ms
@@ -231,7 +276,10 @@ Worth recording, because each one cost a debugging round:
 ## Requirements
 
 - Force Touch trackpad: a MacBook from 2015 on, or a Magic Trackpad 2 or newer.
-- **macOS 14.2 or later** — capturing system output uses `AudioHardwareCreateProcessTap`.
+- **macOS 14.2 or later.** System output is captured with ScreenCaptureKit and needs **Screen
+  Recording permission** (System Settings → Privacy & Security → Screen Recording). The program
+  asks once; without it the audio path stops with a pointer to that setting.
+- A display must be present — ScreenCaptureKit filters by display even when only audio is read.
 - `MultitouchSupport` is private and undocumented — a macOS update could move the functions this
   needs.
 
@@ -260,5 +308,5 @@ way of feeling a track's low end without the speakers, which is handy on a desk,
 2am.
 
 This is also a decent demonstration of three fairly obscure macOS APIs in one small program:
-process taps for system-audio capture, aggregate devices for turning a tap into something
-readable, and the private `MultitouchSupport` framework for driving the haptic motor.
+ScreenCaptureKit for system-audio capture, aggregate devices for wrapping a CoreAudio process tap,
+and the private `MultitouchSupport` framework for driving the haptic motor.

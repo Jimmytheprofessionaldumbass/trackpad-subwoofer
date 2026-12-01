@@ -20,12 +20,15 @@ import Foundation
 import CoreAudio
 import AudioToolbox
 import Darwin
+import ScreenCaptureKit
+import CoreMedia
 
 // MARK: - Options
 
 /// Where the audio comes from.
 enum Source: String {
-    case output   // what the system is playing (a process tap)
+    case output   // what the system is playing (ScreenCaptureKit)
+    case tap      // what the system is rendering (CoreAudio process tap -- creates fine, delivers nothing here)
     case input    // the microphone
 }
 
@@ -50,6 +53,7 @@ struct Options {
     var listDevices: Bool = false
     var check: Bool = false
     var selfTest: Bool = false
+    var explore: Bool = false
     var dryRun: Bool = false
     var device: String? = nil
     var fixedHz: Double? = nil
@@ -88,8 +92,10 @@ trackpad-subwoofer — the Mac's Force Touch trackpad as a subwoofer, driven by 
 
   ./trackpad-subwoofer [options]
 
-  --source WHICH     what to listen to: output (what the system is playing, the default)
-                    or input (the microphone)
+  --source WHICH     what to listen to:
+                      output  what the system is playing (default; ScreenCaptureKit)
+                      tap     the CoreAudio process tap, if you want to try it
+                      input   the microphone
   --exclude-app NAME don't capture audio from apps whose bundle id contains NAME
                     (e.g. --exclude-app Spotify, so the program doesn't hear itself)
   --cutoff HZ       low-pass corner; the top of the sub band            (default 120)
@@ -114,6 +120,8 @@ trackpad-subwoofer — the Mac's Force Touch trackpad as a subwoofer, driven by 
   --dry-run         capture and analyse, but don't drive the trackpad (silent, nothing to feel)
   --selftest        verify the filter and pitch tracking on synthetic signals, then exit
                     (no audio device, no haptic motor, makes no sound)
+  --explore         open the device explorer: see what this Mac is playing, and which
+                    device is carrying your music (read only, makes no sound)
   --device WHICH    input device to listen to: a device id, or part of its name
                     (default: the system default input device)
   --fixed-hz HZ     drive one fixed frequency instead of following the bass pitch
@@ -169,7 +177,7 @@ func parseOptions() -> Options {
             i += 1
             guard i < args.count else { fail("missing a source after --source") }
             guard let s = Source(rawValue: args[i].lowercased()) else {
-                fail("--source wants output or input, got \"\(args[i])\"")
+                fail("--source wants output, tap or input, got \"\(args[i])\"")
             }
             o.source = s
         case "--exclude-app":
@@ -200,6 +208,7 @@ func parseOptions() -> Options {
         case "--list-devices": o.listDevices = true
         case "--check": o.check = true
         case "--selftest": o.selfTest = true
+        case "--explore": o.explore = true
         case "--dry-run": o.dryRun = true
         case "--device":
             i += 1
@@ -521,6 +530,26 @@ final class InputProcessor {
             offset += chunk
         }
     }
+
+    /// Same pipeline, for audio that arrives already mixed to one channel (and possibly
+    /// non-interleaved). ScreenCaptureKit hands over planar buffers, so the channels are summed
+    /// by the caller.
+    func processMono(_ samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        var offset = 0
+        while offset < samples.count {
+            let chunk = min(samples.count - offset, scratch.count)
+            for f in 0..<chunk {
+                let blocked = dc.process(Double(samples[offset + f]))
+                rawScratch[f] = Float(blocked)
+                let filtered = lp4.process(lp3.process(lp2.process(lp1.process(blocked))))
+                scratch[f] = Float(filtered)
+            }
+            ring.write(scratch, count: chunk)
+            rawRing.write(rawScratch, count: chunk)
+            offset += chunk
+        }
+    }
 }
 
 // MARK: - Shared control state (analysis thread -> haptic thread)
@@ -659,7 +688,10 @@ func actuate(tones: [(hz: Double, amp: Double)], ms: Double, level: Float, wavef
 //   input            -- the microphone, for when you want the room's bass instead of the
 //                       computer's.
 //
-// The tap must be PUBLIC: a private aggregate device yields pure silence.
+// The tap is wrapped in a PRIVATE aggregate device with TapAutoStart set. (An earlier note here
+// said the aggregate had to be public -- that was wrong: private + auto-start is what produces 2
+// working input channels. The tap still delivers no samples on this Mac; see the note above
+// startScreenCapture.)
 
 var processor = InputProcessor()
 var control = ControlState()
@@ -780,6 +812,118 @@ func processIDs(named name: String) -> [AudioObjectID] {
 }
 
 /// Opens a capture source and starts pulling samples. Returns the sample rate.
+// MARK: - ScreenCaptureKit capture
+//
+// The CoreAudio process tap is the "correct" API for system audio, but on this Mac it does not
+// deliver: AudioQueueStart on the tap's aggregate returns -66628, and an AudioDevice IOProc on
+// the same aggregate never fires (measured 2026-12-01 with a virtual-device stimulus). The tap
+// itself is created fine and its aggregate reports 2 input channels at 48 kHz -- the failure is
+// in the read path, not in the tap.
+//
+// ScreenCaptureKit is Apple's supported route for system audio and uses a different mechanism.
+// It requires Screen Recording permission; without it, startCapture throws.
+
+var screenStream: Any?
+var screenOutput: Any?
+
+/// Receives ScreenCaptureKit's audio and hands it to the analyser.
+final class ScreenAudioOutput: NSObject, SCStreamOutput {
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+                of type: SCStreamOutputType) {
+        guard type == .audio else { return }
+
+        var needed = 0
+        guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: &needed, bufferListOut: nil,
+            bufferListSize: 0, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+            flags: 0, blockBufferOut: nil) == noErr, needed > 0 else { return }
+
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: needed,
+                                                    alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        let list = raw.assumingMemoryBound(to: AudioBufferList.self)
+        var block: CMBlockBuffer?
+        guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: nil, bufferListOut: list,
+            bufferListSize: needed, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &block) == noErr else { return }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(list)
+        guard !buffers.isEmpty else { return }
+
+        // ScreenCaptureKit delivers non-interleaved Float32: one buffer per channel. Sum them to
+        // mono, which is what the analyser wants.
+        let frames = Int(buffers[0].mDataByteSize) / MemoryLayout<Float>.size
+        guard frames > 0 else { return }
+        var mono = [Float](repeating: 0, count: frames)
+        var channelCount = 0
+        for buffer in buffers {
+            guard let data = buffer.mData else { continue }
+            let values = data.assumingMemoryBound(to: Float.self)
+            let n = min(frames, Int(buffer.mDataByteSize) / MemoryLayout<Float>.size)
+            for i in 0..<n { mono[i] += values[i] }
+            channelCount += 1
+        }
+        if channelCount > 1 {
+            let scale = Float(channelCount)
+            for i in 0..<frames { mono[i] /= scale }
+        }
+        processor.processMono(mono)
+    }
+}
+
+/// Starts ScreenCaptureKit system-audio capture and returns the sample rate.
+func startScreenCapture(options: Options) -> Double {
+    let rate = 48000.0
+    processor.configure(sampleRate: rate, channels: 1,
+                        cutoff: options.cutoffHz, highpass: options.highpassHz)
+
+    let semaphore = DispatchSemaphore(value: 0)
+    var failure: String?
+
+    Task {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first else {
+                failure = "no display available to capture"
+                semaphore.signal()
+                return
+            }
+            let filter = SCContentFilter(display: display, excludingApplications: [],
+                                         exceptingWindows: [])
+            let config = SCStreamConfiguration()
+            // Video is irrelevant here, so keep it at the smallest possible size and rate. Audio
+            // is the only thing read out of the stream.
+            config.width = 2
+            config.height = 2
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+            config.capturesAudio = true
+            config.sampleRate = Int(rate)
+            config.channelCount = 2
+            config.excludesCurrentProcessAudio = true
+
+            let output = ScreenAudioOutput()
+            let stream = SCStream(filter: filter, configuration: config, delegate: nil)
+            try stream.addStreamOutput(output, type: .audio,
+                                        sampleHandlerQueue: .global(qos: .userInitiated))
+            try await stream.startCapture()
+            screenStream = stream
+            screenOutput = output
+        } catch {
+            failure = "\(error)"
+        }
+        semaphore.signal()
+    }
+    semaphore.wait()
+
+    if let failure {
+        fail("couldn't start system-audio capture (\(failure)).\n\n  This uses ScreenCaptureKit, which needs Screen Recording permission:\n  System Settings -> Privacy & Security -> Screen Recording.\n\n  Or use --source input to read the microphone instead.")
+    }
+    return rate
+}
+
 func startCapture(device: AudioDeviceID?, options: Options, source: Source) -> Double {
     var sampleRate: Double
     var channels: Int
@@ -787,6 +931,10 @@ func startCapture(device: AudioDeviceID?, options: Options, source: Source) -> D
 
     switch source {
     case .output:
+        // ScreenCaptureKit, because the CoreAudio process tap does not deliver audio on this Mac
+        // (see the note above startScreenCapture).
+        return startScreenCapture(options: options)
+    case .tap:
         if #available(macOS 14.2, *) {
             let tap = createOutputTap(excludeApp: options.excludeApp)
             captureDevice = tap.device
@@ -859,6 +1007,18 @@ func startCapture(device: AudioDeviceID?, options: Options, source: Source) -> D
 }
 
 func stopCapture() {
+    // ScreenCaptureKit first: stopping it is asynchronous, so give it a moment to finish rather
+    // than exiting with a stream still running.
+    if let stream = screenStream as? SCStream {
+        let semaphore = DispatchSemaphore(value: 0)
+        Task {
+            try? await stream.stopCapture()
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 2.0)
+        screenStream = nil
+        screenOutput = nil
+    }
     if let q = audioQueue {
         AudioQueueStop(q, true)
         AudioQueueDispose(q, true)
@@ -1481,6 +1641,29 @@ if options.selfTest {
     selfTest(options: options)
 }
 
+/// Hands off to the companion tool that ships next to this binary. It is a separate program
+/// because it is interactive and has its own main loop.
+if options.explore {
+    let selfPath = CommandLine.arguments[0]
+    let dir = (selfPath as NSString).deletingLastPathComponent
+    let tool = dir.isEmpty ? "device-explorer" : dir + "/device-explorer"
+    guard FileManager.default.isExecutableFile(atPath: tool) else {
+        print("device-explorer isn't next to this binary (\(tool)).")
+        print("Build it with ./build.sh, or grab it from the release download.")
+        exit(1)
+    }
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: tool)
+    do {
+        try child.run()
+    } catch {
+        print("couldn't start device-explorer: \(error)")
+        exit(1)
+    }
+    child.waitUntilExit()
+    exit(child.terminationStatus)
+}
+
 if options.listDevices {
     let def = defaultInputDevice()
     for id in allDeviceIDs() where hasInputStreams(id) {
@@ -1593,7 +1776,9 @@ out("trackpad-subwoofer\n")
 if options.dryRun { out("  dry run: analysing only, the trackpad stays still\n") }
 switch options.source {
 case .output:
-    out("  source: system output (everything the Mac is playing)\n")
+    out("  source: system output — everything the Mac is playing (ScreenCaptureKit)\n")
+case .tap:
+    out("  source: system output — CoreAudio process tap (experimental; may deliver nothing)\n")
 case .input:
     if let device = resolveInputDevice(options.device) {
         out("  source: microphone — \(deviceName(device))\n")

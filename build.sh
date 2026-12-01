@@ -28,17 +28,26 @@ if [ -z "$1" ] || [ "$1" -lt 5 ] || { [ "$1" -eq 5 ] && [ "$2" -lt 7 ]; }; then
   (Software Update, or: xcode-select --install)."
 fi
 
-# macOS 14.2 is the floor: capturing system output uses AudioHardwareCreateProcessTap.
+# macOS 14.2 is the floor: system output is captured with ScreenCaptureKit (13+) and the
+# process-tap fallback uses AudioHardwareCreateProcessTap (14.2+).
 mkdir -p build
 echo "building for Apple Silicon…"
 swiftc -O -target arm64-apple-macos14.2 trackpad-subwoofer.swift -o build/trackpad-subwoofer-arm64 \
     || fail "the Apple Silicon build failed (errors above). Make sure Xcode or the Command Line Tools are up to date."
+swiftc -O -target arm64-apple-macos14.2 device-explorer.swift -o build/device-explorer-arm64 \
+    || fail "the Apple Silicon device-explorer build failed (errors above)."
 
 echo "building for Intel…"
 swiftc -O -target x86_64-apple-macos14.2 trackpad-subwoofer.swift -o build/trackpad-subwoofer-x86_64 \
     || fail "the Intel build failed (errors above). Make sure Xcode or the Command Line Tools are up to date."
+swiftc -O -target x86_64-apple-macos14.2 device-explorer.swift -o build/device-explorer-x86_64 \
+    || fail "the Intel device-explorer build failed (errors above)."
 
 lipo -create build/trackpad-subwoofer-arm64 build/trackpad-subwoofer-x86_64 -output build/trackpad-subwoofer
+lipo -create build/device-explorer-arm64 build/device-explorer-x86_64 -output build/device-explorer
 codesign -s - -f build/trackpad-subwoofer 2>/dev/null || true
+codesign -s - -f build/device-explorer 2>/dev/null || true
 mv -f build/trackpad-subwoofer trackpad-subwoofer     # a rename, so a copy that's already running isn't disturbed
-echo "built ./trackpad-subwoofer ($(lipo -archs trackpad-subwoofer)). Run it with: ./trackpad-subwoofer"
+mv -f build/device-explorer device-explorer
+echo "built ./trackpad-subwoofer ($(lipo -archs trackpad-subwoofer)) and ./device-explorer ($(lipo -archs device-explorer))"
+echo "Run ./trackpad-subwoofer, or ./trackpad-subwoofer --explore to find your audio device."
