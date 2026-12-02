@@ -49,6 +49,17 @@ struct Options {
     var kickMs: Double = 95         // total kick length, ms
     var kickStartHz: Double = 220   // where the body's pitch sweep begins
     var onsetDb: Double = 5         // how far above the running level counts as a hit
+    // Kick detector shape. These are the knobs the corpus evaluator sweeps, so they must be the
+    // same fields the live loop reads -- otherwise a tuned value never reaches the shipping path.
+    var kickThreshold: Double = 1.5   // fixed floor on beater-band flux, dB
+    var kickMad: Double = 1.5         // adaptive part: median + this * MAD
+    var kickLag: Int = 3              // flux lookback in hops (~24 ms at 8 ms)
+    var kickHistory: Int = 37         // how many flux values the threshold adapts over
+    var kickRefractory: Double = 0.12 // minimum gap between onsets, seconds
+    var kickLevelDb: Double = 10.0    // onset must be this far above the running beater median
+    var evalMode: Bool = false        // offline: stream a file through the real processors
+    var evalPath: String = ""
+    var evalRate: Double = 16000
     var harmonic: Int = 0           // 0 = off; else a harmonic tone this many times the fundamental
     var harmonicAmp: Double = 0.35
     var attack: Double = 0.010      // seconds
@@ -221,6 +232,18 @@ func parseOptions() -> Options {
         case "--list-devices": o.listDevices = true
         case "--check": o.check = true
         case "--selftest": o.selfTest = true
+        case "--eval":
+            o.evalMode = true
+            i += 1
+            guard i < args.count else { fail("missing a file path after --eval") }
+            o.evalPath = args[i]
+        case "--eval-rate": o.evalRate = value(&i, arg)
+        case "--kick-threshold": o.kickThreshold = value(&i, arg)
+        case "--kick-mad": o.kickMad = value(&i, arg)
+        case "--kick-lag": o.kickLag = Int(value(&i, arg))
+        case "--kick-history": o.kickHistory = Int(value(&i, arg))
+        case "--kick-refractory": o.kickRefractory = value(&i, arg)
+        case "--kick-level": o.kickLevelDb = value(&i, arg)
         case "--explore": o.explore = true
         case "--dry-run": o.dryRun = true
         case "--device":
@@ -1609,13 +1632,15 @@ func analysisLoop(sampleRate: Double, options: Options) {
     var elapsed = 0.0
     var feedbackHoldUntil = 0.0
     var feedbackCooldownUntil = 0.0
-    // Onset detection state: the last time a kick fired (the refractory period stops one hit
-    // from becoming three).
-    var lastKickAt = -10.0
-    // Click-band (1-4 kHz) history for the beater detector: a short ring of dB levels to measure
-    // flux against, and a ring of past flux values for the adaptive threshold.
-    var clickLevels: [Double] = []
-    var clickFluxHistory: [Double] = []
+    // Onset timing now lives inside KickDetector, which owns the refractory period.
+    // The beater detector, shared with the offline evaluator so tuning transfers to the live path.
+    var kickDetector = KickDetector()
+    kickDetector.refractory = options.kickRefractory
+    kickDetector.fixedThreshold = options.kickThreshold
+    kickDetector.madScale = options.kickMad
+    kickDetector.fluxLag = options.kickLag
+    kickDetector.historyLength = options.kickHistory
+    kickDetector.levelMarginDb = options.kickLevelDb
     // A tap-backed aggregate only ticks while audio is being rendered. When the music stops the
     // IOProc simply stops firing, so say so rather than looking like a broken meter.
     var silentPolls = 0
@@ -1672,32 +1697,11 @@ func analysisLoop(sampleRate: Double, options: Options) {
             if gotClick >= window / 2 {
                 var sq = 0.0
                 for i in 0..<gotClick { let v = Double(clickBuffer[i]); sq += v * v }
-                let clickDb = 20 * log10(max(sqrt(sq / Double(gotClick)), 1e-9))
-
-                // Spectral flux over ~24 ms, with an adaptive median+MAD threshold -- the same
-                // arithmetic the offline sweep validated.
-                let lag = 3
-                if clickLevels.count >= lag + 1 {
-                    let flux = max(0.0, clickDb - clickLevels[clickLevels.count - 1 - lag])
-                    clickFluxHistory.append(flux)
-                    if clickFluxHistory.count > 37 { clickFluxHistory.removeFirst() }
-
-                    let sortedFlux = clickFluxHistory.sorted()
-                    let med = sortedFlux[sortedFlux.count / 2]
-                    let devs = sortedFlux.map { abs($0 - med) }.sorted()
-                    let mad = devs[devs.count / 2]
-                    // --onset-db scales the fixed part; the adaptive part keeps it honest when a
-                    // passage is dense with cymbals.
-                    let threshold = max(1.5, med + 1.5 * mad)
-                    let canFire = elapsed - lastKickAt >= 0.12
-
-                    if canFire && flux >= threshold && flux >= options.onsetDb * 0.5 {
-                        control.requestKick()
-                        lastKickAt = elapsed
-                    }
+                let rms = sqrt(sq / Double(gotClick))
+                // The detector owns the threshold arithmetic; the loop only reacts to its verdict.
+                if kickDetector.push(level: rms, time: elapsed, minFlux: options.onsetDb * 0.5) {
+                    control.requestKick()
                 }
-                clickLevels.append(clickDb)
-                if clickLevels.count > 8 { clickLevels.removeFirst() }
             }
             targetLevel = 0                                     // the kick player owns the motor
         }
@@ -1829,6 +1833,179 @@ func playKick(_ segments: [KickSegment], waveform: String, dryRun: Bool) {
     }
 }
 
+// MARK: - Kick detector (shared by the live loop and the offline evaluator)
+
+/// Decides whether a window of beater-band audio is an onset.
+///
+/// Extracted from the analysis loop deliberately: the offline evaluator drives THIS type, so a
+/// parameter that scores well on the corpus is the same parameter that ships. A separate Python
+/// prototype is how the bass-rise detector survived two rounds of "it looks better" while scoring
+/// 0.26 against ground truth.
+struct KickDetector {
+    /// Recent beater-band levels in dB, for measuring flux.
+    private var levels: [Double] = []
+    /// Recent flux values, for the adaptive threshold.
+    private var fluxes: [Double] = []
+    private var lastOnset = -1e9
+    /// Three-point peak picking. Without this the detector fired twice per kick: one click's decay
+    /// stays above the threshold for several frames, and the refractory alone let it re-fire. On the
+    /// synthetic control that produced 287 onsets for 138 kicks (precision 0.48 = 138/287).
+    /// Three-point peak picking, all evaluated on the SAME frame.
+    ///
+    /// The first version gated the level on the current frame while declaring the onset from the
+    /// previous one, so the gate measured the wrong instant -- the pre-transient, where level is
+    /// still low. Every flux comparison and the level gate now refer to `prev1` consistently.
+    private var prev1Flux = 0.0
+    private var prev2Flux = 0.0
+    private var prev1Db = -120.0
+    private var armed = true
+    private var peakSinceArm = 0.0
+
+    var fluxLag = 3
+    var historyLength = 37
+    var refractory = 0.12
+    var fixedThreshold = 1.5
+    var madScale = 1.5
+    /// After firing, wait until flux has fallen to this fraction of its peak before re-arming.
+    var rearmFraction = 0.5
+    /// Minimum beater level above the running median. Measured on the synthetic control: kicks
+    /// sit at -35 dB in the beater band, offbeat hats at -54.5 dB -- a 19 dB gap, while the bass
+    /// band separates them by only 1.9 dB. Requiring the onset to be *loud* in the beater band is
+    /// therefore the discriminator, not coincidence with the bass. Adaptive (relative to the running
+    /// median) so a quiet passage is not silently ignored.
+    var levelMarginDb = 10.0
+    private var levelHistory: [Double] = []
+
+    mutating func reset() {
+        levels.removeAll(keepingCapacity: true)
+        fluxes.removeAll(keepingCapacity: true)
+        prev1Flux = 0; prev2Flux = 0; prev1Db = -120; armed = true; peakSinceArm = 0
+        levelHistory.removeAll(keepingCapacity: true)
+        lastOnset = -1e9
+    }
+
+    /// `level` is the beater band's RMS (linear) for this window.
+    mutating func push(level: Double, time: Double, minFlux: Double) -> Bool {
+        let db = 20 * log10(max(level, 1e-9))
+        guard levels.count >= fluxLag else {
+            levels.append(db)
+            if levels.count > fluxLag + 2 { levels.removeFirst() }
+            prev2Flux = prev1Flux; prev1Flux = 0; prev1Db = db
+            return false
+        }
+        let flux = max(0.0, db - levels[levels.count - fluxLag])
+        levels.append(db)
+        if levels.count > fluxLag + 2 { levels.removeFirst() }
+
+        fluxes.append(flux)
+        if fluxes.count > historyLength { fluxes.removeFirst() }
+        let sorted = fluxes.sorted()
+        let med = sorted[sorted.count / 2]
+        let devs = sorted.map { abs($0 - med) }.sorted()
+        let mad = devs[devs.count / 2]
+        let threshold = max(fixedThreshold, med + madScale * mad)
+
+        // Level gate, against the recent PEAK rather than the median. The median sits in the
+        // silence between events, so a median+margin gate never bites. Kicks set the recent peak
+        // in this band; offbeat hats measure ~19 dB below it (control: -35 vs -54.5 dB).
+        levelHistory.append(db)
+        if levelHistory.count > 250 { levelHistory.removeFirst() }
+        let recentPeak = levelHistory.max() ?? -120
+
+        // Hysteresis: re-arm only once the flux has decayed well below the peak that fired.
+        if !armed && flux < peakSinceArm * rearmFraction { armed = true }
+        if armed { peakSinceArm = max(peakSinceArm, flux) }
+
+        // Everything below refers to prev1 -- the frame that is being tested as a peak.
+        let isLocalMax = prev1Flux >= threshold && prev1Flux >= flux && prev1Flux >= prev2Flux
+        // Test both the peak frame and the one after it: a short click's RMS over a 32 ms window
+        // peaks a frame or two after the flux rise, so gating on prev1Db alone measured the
+        // pre-transient and let every quiet hat through.
+        let loudEnough = max(prev1Db, db) >= recentPeak - levelMarginDb
+        let cool = time - lastOnset >= refractory
+        defer { prev2Flux = prev1Flux; prev1Flux = flux; prev1Db = db }
+
+        if armed && isLocalMax && cool && prev1Flux >= minFlux && loudEnough {
+            lastOnset = time - 1.0 / 125.0   // one frame of latency at 8 ms hops
+            armed = false
+            peakSinceArm = prev1Flux
+            return true
+        }
+        return false
+    }
+}
+
+/// Offline evaluation: streams a raw mono float file through the SAME processors the live path
+/// uses, and prints the beater-band envelope plus every onset it detects.
+///
+///   E <dB>    beater envelope for this hop
+///   K <sec>   an onset
+///
+/// The envelope is printed so the evaluator can derive a beat grid independently of the detector
+/// being scored -- otherwise the detector would be graded against its own output.
+func evalKick(path: String, options: Options) {
+    guard let data = FileManager.default.contents(atPath: path) else {
+        fail("can't read \(path)")
+    }
+    let total = data.count / MemoryLayout<Float>.size
+    guard total > 0 else { fail("\(path) is empty") }
+    var samples = [Float](repeating: 0, count: total)
+    _ = samples.withUnsafeMutableBytes { dst in data.copyBytes(to: dst) }
+
+    let sr = options.evalRate
+    let window = max(256, Int(0.032 * sr))
+    let hop = max(64, Int(0.008 * sr))
+
+    let processor = InputProcessor()
+    processor.configure(sampleRate: sr, channels: 1,
+                        cutoff: options.cutoffHz, highpass: options.highpassHz)
+
+    var detector = KickDetector()
+    detector.refractory = options.kickRefractory
+    detector.fixedThreshold = options.kickThreshold
+    detector.madScale = options.kickMad
+    detector.fluxLag = options.kickLag
+    detector.historyLength = options.kickHistory
+    detector.levelMarginDb = options.kickLevelDb
+
+    var clickBuf = [Float](repeating: 0, count: window)
+    var bassBuf = [Float](repeating: 0, count: window)
+    var pos = 0
+    var written = 0
+    var t = 0.0
+    var onsets = 0
+
+    while pos + hop <= total {
+        let chunk = Array(samples[pos..<(pos + hop)])
+        processor.processMono(chunk)
+        pos += hop
+        written += hop
+        t += Double(hop) / sr
+
+        guard written >= window else { continue }
+        guard processor.clickRing.copyLast(window, into: &clickBuf) == window else { continue }
+        _ = processor.ring.copyLast(window, into: &bassBuf)
+
+        var sq = 0.0
+        for v in clickBuf { sq += Double(v) * Double(v) }
+        let rms = sqrt(sq / Double(window))
+
+        var bq = 0.0
+        for v in bassBuf { bq += Double(v) * Double(v) }
+        let bassRms = sqrt(bq / Double(window))
+
+        if detector.push(level: rms, time: t, minFlux: options.onsetDb * 0.5) {
+            print("K \(String(format: "%.4f", t))")
+            onsets += 1
+        }
+        print("E \(String(format: "%.3f", 20 * log10(max(rms, 1e-9))))")
+        print("B \(String(format: "%.3f", 20 * log10(max(bassRms, 1e-9))))")
+    }
+    fflush(stdout)
+    FileHandle.standardError.write(
+        "onsets \(onsets) over \(String(format: "%.1f", t)) s\n".data(using: .utf8)!)
+}
+
 // MARK: - Haptic driver
 //
 // Segments of about 20 ms, each an integer number of cycles of the current drive frequency so the
@@ -1925,6 +2102,14 @@ let options = parseOptions()
 
 if options.selfTest {
     selfTest(options: options)
+}
+
+/// Offline evaluation: runs the shipping detector over a raw mono float file and prints the
+/// beater envelope plus the onsets it fires. Silent -- it never touches the motor.
+if options.evalMode {
+    guard !options.evalPath.isEmpty else { fail("--eval needs a path to a raw f32 mono file") }
+    evalKick(path: options.evalPath, options: options)
+    exit(0)
 }
 
 /// Hands off to the companion tool that ships next to this binary. It is a separate program

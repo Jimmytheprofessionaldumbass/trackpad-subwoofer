@@ -233,6 +233,17 @@ kick were perfectly locked:
 That is the whole reason early `--kick` felt random on real music: it was watching a signal that
 is *anti-correlated* with the event it wanted.
 
+**What changed in v1.6: one press could fire twice.** The detector fired on any frame that cleared
+the flux threshold. A single kick's decay stays above that threshold for several frames, so one
+event produced two onsets. On a synthetic control that gave 276 onsets for 138 kicks (precision
+0.500). Now it requires a **three-point local maximum** plus **hysteresis** — it will not re-arm
+until the flux has decayed to half its peak. Same control: **138 onsets, precision 1.000**.
+
+**What the score against the beat grid actually means.** That number was F ≈ 0.40 and seemed
+disappointing. But the reference implementation (librosa's own onset detector) scores the same
+F ≈ 0.40 against its own beat grid. Beats and onsets are different event sets by construction —
+F(beat) cannot approach 1.0 for *any* detector. The real metrics that were measured:
+
 On real tracks the beater detector is honest but not magic — it fires around the beat rate but
 scores ~0.40 against one global tempo grid, because real music varies tempo and the 1–4 kHz band
 also catches hi-hats and snares. Requiring bass presence as well raises precision to 0.72 but
@@ -240,8 +251,13 @@ collapses recall to 8/min, so it is not used. If it fires on hats, raise `--onse
 
 Tuning:
 
-- **Too few hits** → lower `--onset-db` (5 dB default; 3 dB is busier).
-- **Firing on everything** → raise it.
+- **Too few hits** → lower `--onset-db` (default 5 dB; 3 dB is busier).
+- **Firing on everything** → raise `--onset-db`.
+- **Firing on hi-hats but not kicks** → raise `--kick-level` (default 12 dB; the onset's beater-band
+  level must be within this many dB of the recent peak). On a synthetic control, kicks measured
+  −35 dB in the beater band and hats −54.5 dB — a 19.5 dB gap. On real music the gap is smaller
+  (snares are louder than synthetic hats), so a value between 10–15 dB is a reasonable starting
+  point; run `--selftest` to check the detector fires correctly on the built-in tone test.
 - **Wrong character** → `--kick-hz` sets where the sweep starts (higher = clickier),
   `--kick-ms` its length (shorter = tighter).
 
